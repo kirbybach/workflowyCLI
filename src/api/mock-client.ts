@@ -7,7 +7,7 @@
  * allowing safe testing of all CRUD operations without affecting real data.
  */
 
-import type { WorkflowyNode } from './client.js';
+import type { WorkflowyNode, WorkflowyFlatNode } from './client.js';
 
 // Default mock data - a realistic tree structure for testing
 const DEFAULT_MOCK_TREE: WorkflowyNode[] = [
@@ -211,6 +211,30 @@ export class MockWorkflowyClient {
         }
 
         return node;
+    }
+
+    async listAll(): Promise<WorkflowyFlatNode[]> {
+        await this.delay(10);
+        const flat: WorkflowyFlatNode[] = [];
+        this.flattenTree(this.data, 'None', flat);
+        return flat;
+    }
+
+    private flattenTree(nodes: WorkflowyNode[], parentId: string, out: WorkflowyFlatNode[]): void {
+        for (const node of nodes) {
+            const flat: WorkflowyFlatNode = {
+                id: node.id,
+                name: node.name,
+                parent_id: parentId,
+            };
+            if (node.note) flat.note = node.note;
+            if (node.completedAt) flat.completedAt = node.completedAt;
+            if (node.k !== undefined) flat.priority = node.k;
+            out.push(flat);
+            if (node.ch && node.ch.length > 0) {
+                this.flattenTree(node.ch, node.id, out);
+            }
+        }
     }
 
     // --- Helper Methods ---

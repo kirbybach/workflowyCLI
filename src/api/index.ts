@@ -5,7 +5,7 @@
  * depending on the WF_MOCK environment variable.
  */
 
-import { WorkflowyClient, type WorkflowyNode } from './client.js';
+import { WorkflowyClient, type WorkflowyNode, type WorkflowyFlatNode } from './client.js';
 import { MockWorkflowyClient, isMockMode } from './mock-client.js';
 
 /**
@@ -22,6 +22,7 @@ export interface IWorkflowyClient {
     completeNode(id: string): Promise<void>;
     uncompleteNode(id: string): Promise<void>;
     moveNode(id: string, parentId: string, priority: number): Promise<WorkflowyNode>;
+    listAll(): Promise<WorkflowyFlatNode[]>;
 }
 
 // Singleton instances
@@ -70,5 +71,5 @@ export function getMockClient(): MockWorkflowyClient | null {
 }
 
 // Re-export types for convenience
-export type { WorkflowyNode } from './client.js';
+export type { WorkflowyNode, WorkflowyFlatNode } from './client.js';
 export { isMockMode } from './mock-client.js';

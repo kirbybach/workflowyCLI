@@ -9,6 +9,19 @@ export interface WorkflowyNode {
     ch?: WorkflowyNode[]; // Children
 }
 
+/** Flat item as returned by /api/beta/list-all/ */
+export interface WorkflowyFlatNode {
+    id: string;
+    name: string;               // node name
+    note?: string | null;       // node note
+    parent_id?: string | null;  // parent node id (null for root-level)
+    priority?: number;          // sort order
+    completed?: boolean;        // completion flag
+    completedAt?: number | null;// completion timestamp
+    createdAt?: number;         // creation timestamp
+    modifiedAt?: number;        // last modified timestamp
+}
+
 export interface WorkflowyResponse {
     projectTreeData: {
         mainProjectTreeInfo: {
@@ -56,6 +69,7 @@ const requestSemaphore = new Semaphore(2);
 
 export class WorkflowyClient {
     private apiKey: string | undefined;
+    private rateLimitUntil: number = 0; // Global circuit breaker for 429s
 
     constructor() {
         this.apiKey = config.get('apiKey');
@@ -70,13 +84,20 @@ export class WorkflowyClient {
         return this.apiKey;
     }
 
-    private async request(endpoint: string, options: RequestInit = {}, retries = 5): Promise<any> {
+    private async request(endpoint: string, options: RequestInit = {}, retries = 3): Promise<any> {
         if (!this.apiKey) {
             throw new Error("API Key not found. Please log in first.");
         }
 
+        // Circuit breaker: fail fast if we are currently rate limited
+        if (Date.now() < this.rateLimitUntil) {
+            const remaining = Math.ceil((this.rateLimitUntil - Date.now()) / 1000);
+            throw new Error(`API Error: 429 Too Many Requests (Rate limited for ${remaining} more seconds)`);
+        }
+
         // Acquire lock
         await requestSemaphore.acquire();
+        let released = false;
 
         try {
             const url = `${BASE_URL}${endpoint}`;
@@ -90,30 +111,31 @@ export class WorkflowyClient {
 
             if (response.status === 429) {
                 if (retries > 0) {
-                    // Check Retry-After header
                     const retryAfter = response.headers.get('Retry-After');
                     let delay = 1000;
 
                     if (retryAfter) {
                         const seconds = parseInt(retryAfter, 10);
-                        if (!isNaN(seconds)) {
-                            delay = seconds * 1000;
-                        } else {
-                            // Could be date string, but Workflowy usually sends seconds
-                        }
+                        if (!isNaN(seconds)) delay = seconds * 1000;
                     } else {
-                        // Exponential backoff: 2s, 4s, 8s, 16s, 32s with jitter
-                        const baseDelay = Math.pow(2, 6 - retries) * 1000;
-                        const jitter = Math.random() * 500;
-                        delay = baseDelay + jitter;
+                        const baseDelay = Math.pow(2, 4 - retries) * 1000; // 2s, 4s, 8s
+                        delay = baseDelay + Math.random() * 500;
                     }
 
-                    // Release lock while waiting so others can try (or not? better to hold if global rate limit?)
-                    // If we hold, we block everyone. If we release, we might let others hit limit.
-                    // Usually better to release and let the queue manage flow.
+                    // If delay is huge, don't wait — just break the circuit and fail fast
+                    if (delay > 10000) {
+                        this.rateLimitUntil = Date.now() + delay;
+                        throw new Error(`API Error: 429 Too Many Requests (Rate limited, backoff too large)`);
+                    }
+
                     requestSemaphore.release();
+                    released = true;
                     await new Promise(resolve => setTimeout(resolve, delay));
                     return this.request(endpoint, options, retries - 1);
+                } else {
+                    // Exhausted retries, break circuit for 1 minute to protect API
+                    this.rateLimitUntil = Date.now() + 60000;
+                    throw new Error(`API Error: 429 Too Many Requests (Exhausted retries)`);
                 }
             }
 
@@ -125,7 +147,9 @@ export class WorkflowyClient {
             return text ? JSON.parse(text) : {};
         } finally {
             // Always release lock
-            requestSemaphore.release();
+            if (!released) {
+                requestSemaphore.release();
+            }
         }
     }
 
@@ -136,6 +160,9 @@ export class WorkflowyClient {
     async getNodes(parentId: string = "None"): Promise<WorkflowyNode[]> {
         const url = `/nodes?parent_id=${parentId}`;
         const data = await this.request(url);
+        if (process.env.WF_DEBUG) {
+            console.error(`[DEBUG] getNodes(${parentId}) response keys:`, Object.keys(data));
+        }
         return data.nodes || [];
     }
 
@@ -156,7 +183,7 @@ export class WorkflowyClient {
             method: 'POST',
             body: JSON.stringify(body)
         });
-        return data; // returns the new node
+        return data.node || data; // returns the new node
     }
 
     async updateNode(id: string, updates: Partial<WorkflowyNode>): Promise<WorkflowyNode> {
@@ -166,7 +193,7 @@ export class WorkflowyClient {
             method: 'POST', // Doc summary said POST
             body: JSON.stringify(updates)
         });
-        return data;
+        return data.node || data;
     }
 
     async deleteNode(id: string): Promise<void> {
@@ -197,6 +224,32 @@ export class WorkflowyClient {
             method: 'POST',
             body: JSON.stringify({ parent_id: parentId, priority })
         });
-        return data;
+        return data.node || data;
+    }
+
+    /**
+     * Fetches ALL nodes in a single API call via the beta list-all endpoint.
+     * Rate-limited to 1 request/hour by Workflowy.
+     * Returns a flat array; use buildTreeFromFlat() in sync.ts to convert to a tree.
+     */
+    async listAll(): Promise<WorkflowyFlatNode[]> {
+        if (!this.apiKey) {
+            throw new Error('API Key not found. Please log in first.');
+        }
+        const url = 'https://workflowy.com/api/beta/list-all/';
+        const response = await fetch(url, {
+            headers: {
+                Authorization: `Bearer ${this.apiKey}`,
+            },
+        });
+        if (!response.ok) {
+            throw new Error(`list-all API Error: ${response.status} ${response.statusText}`);
+        }
+        const data = await response.json() as any;
+        // The response is either an array directly or wrapped in a key
+        if (Array.isArray(data)) return data as WorkflowyFlatNode[];
+        if (data.items && Array.isArray(data.items)) return data.items as WorkflowyFlatNode[];
+        if (data.nodes && Array.isArray(data.nodes)) return data.nodes as WorkflowyFlatNode[];
+        return [];
     }
 }

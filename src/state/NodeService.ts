@@ -20,6 +20,24 @@ export class NodeService {
         return this.nodeCache.get(nodeId);
     }
 
+    clearCache(): void {
+        this.nodeCache.clear();
+        this.flatCache.clear();
+        this.syncService.clearCache();
+    }
+
+    private normalizeCreatedNode(newNode: WorkflowyNode, fallbackName: string, fallbackNote?: string): WorkflowyNode {
+        if (newNode.name == null || newNode.name === '') {
+            newNode.name = fallbackName;
+        }
+
+        if (newNode.note == null && fallbackNote !== undefined) {
+            newNode.note = fallbackNote;
+        }
+
+        return newNode;
+    }
+
 
     // --- Reads ---
 
@@ -29,7 +47,12 @@ export class NodeService {
             return this.nodeCache.get(nodeId)!;
         }
 
-        // 2. Check sync service cache (full tree)
+        // 2. Load disk cache into memory if not already there
+        if (!forceRefresh) {
+            await this.syncService.getTree(); // This triggers tryLoadCache
+        }
+
+        // 3. Check sync service cache (full tree)
         if (!forceRefresh) {
             const fullTree = this.syncService.getInMemoryTree();
             if (fullTree) {
@@ -106,7 +129,14 @@ export class NodeService {
     // --- Mutations ---
 
     async createNode(parentId: string, name: string, note?: string): Promise<WorkflowyNode> {
-        const newNode = await this.client.createNode(parentId, name, note);
+        let newNode = await this.client.createNode(parentId, name, note);
+
+        // Robustness: handle wrapped response if client didn't unwrap
+        if (!(newNode as any).id && (newNode as any).node) {
+            newNode = (newNode as any).node;
+        }
+
+        newNode = this.normalizeCreatedNode(newNode, name, note);
         this.nodeCache.delete(parentId);
         this.flatCache.set(newNode.id, newNode);
         this.syncService.addNodeToCache(parentId, newNode);

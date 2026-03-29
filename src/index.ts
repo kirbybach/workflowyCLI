@@ -29,6 +29,7 @@ import './commands/goto.js';
 import './commands/cat.js';
 import './commands/export.js';
 import './commands/import.js';
+import './commands/ignore.js';
 
 import { getCommand, parseArgs } from './commands/registry.js';
 
@@ -137,6 +138,24 @@ program
             } else {
                 console.error(`Error: ${e.message}`);
             }
+            process.exit(1);
+        }
+    });
+program
+    .command('ignore [action] [nodeName...]')
+    .description('Manage ignored nodes to speed up sync (actions: add, rm, ls)')
+    .action(async (action, nodeNameArgs) => {
+        try {
+            const session = await createSession();
+            const { getCommand, parseArgs } = await import('./commands/registry.js');
+            const cmdDef = getCommand('ignore')!;
+            const args = [];
+            if (action) args.push(action);
+            if (nodeNameArgs && nodeNameArgs.length) args.push(...nodeNameArgs);
+            const ctx = parseArgs(cmdDef, args);
+            await cmdDef.handler(session, ctx);
+        } catch (e: any) {
+            console.error(`Error: ${e.message}`);
             process.exit(1);
         }
     });
