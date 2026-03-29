@@ -84,6 +84,7 @@ export async function startRepl(session: Session) {
 
     config.set('history', (rl as any).history);
     rl.close();
+    process.exit(0);
 }
 
 function parseArgs(str: string): string[] {

@@ -70,6 +70,8 @@ export class PathResolver {
     }
 
     async resolveOneLevel(parentId: string, arg: string, nodeService: NodeService): Promise<WorkflowyNode | null> {
+        if (!arg) return null;
+
         const children = await nodeService.getChildren(parentId);
 
         // 1. Try Index
@@ -81,7 +83,7 @@ export class PathResolver {
         }
 
         // 2. Exact Name
-        const exactMatches = children.filter(c => c.name === arg);
+        const exactMatches = children.filter(c => (c.name || '') === arg);
         if (exactMatches.length === 1) {
             return exactMatches[0] || null;
         }
@@ -91,7 +93,10 @@ export class PathResolver {
         if (uuidMatch) return uuidMatch;
 
         // 4. Fuzzy
-        const fuzzyMatches = children.filter(c => c.name.toLowerCase().startsWith(arg.toLowerCase()));
+        const fuzzyMatches = children.filter(c => {
+            const name = c.name || "";
+            return name.toLowerCase().startsWith(arg.toLowerCase());
+        });
         if (fuzzyMatches.length === 1) {
             return fuzzyMatches[0] || null;
         }

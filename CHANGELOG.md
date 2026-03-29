@@ -2,6 +2,26 @@
 
 All notable changes to the WorkflowyCLI project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Prevented semaphore over-release during 429 retries, so request throttling remains effective under rate limiting.
+- Made full-tree sync single-flight so concurrent callers share one in-progress refresh instead of issuing duplicate bulk syncs.
+- Made `wf ignore add|rm` transactional: if the refresh fails, the previous ignore list and last good cache are preserved.
+
+## [1.1.0] - 2026-03-20
+
+### Added
+- **Node Ignore Feature**: `wf ignore [add|rm|ls]` command to dynamically skip syncing large subrees (e.g., Archives), significantly improving performance and preventing API rate limits.
+- **Bulk Sync Optimization**: Leverages the Workflowy `/api/beta/list-all/` endpoint to fetch the entire tree in a single network request instead of recursive per-node requests.
+- **Improved Cache TTL**: Increased cache validity to 55 minutes to align with the beta API rate limit, making the CLI much faster and more reliable for large accounts.
+
+### Fixed
+- Sync timeouts (60 seconds) on accounts with large non-lazy trees.
+- Stale-while-revalidate cache bug where deleted/moved nodes continued showing up because background refresh syncs continuously timed out.
+
+---
+
 ## [1.0.0] - 2026-03-13
 
 ### Core Capabilities

@@ -1,21 +1,22 @@
 import Conf from 'conf';
 import chalk from 'chalk';
-import { isMockMode, type IWorkflowyClient } from '../api/index.js'; // Use interface
-import type { WorkflowyNode } from '../api/client.js';
+import { isMockMode, type IWorkflowyClient } from '../api/index.js';
+import type { WorkflowyNode, WorkflowyFlatNode } from '../api/client.js';
 
 interface TreeCache {
     syncedAt: number;
     root: WorkflowyNode[];
 }
 
-const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes standard TTL
-const SYNC_TIMEOUT_MS = 60000;      // 60 seconds timeout (increased for larger trees)
+const CACHE_TTL_MS = 55 * 60 * 1000; // 55 minutes — respects list-all 1/hour rate limit
+const SYNC_TIMEOUT_MS = 120_000;      // 120 seconds timeout
 
 import type { PathSegment, SearchResult, SearchOptions } from './types.js';
 
 export class TreeSyncService {
     private client: IWorkflowyClient;
     private cache: Conf<{ tree: TreeCache }>;
+    private config: Conf<{ ignoredNodes: string[] }>;
     private inMemoryTree: WorkflowyNode[] | null = null;
     private syncInProgress: Promise<WorkflowyNode[]> | null = null;
     private lastSyncedAt: number = 0;
@@ -27,6 +28,10 @@ export class TreeSyncService {
         this.cache = new Conf<{ tree: TreeCache }>({
             projectName: `workflowycli-tree${suffix}`,
             clearInvalidConfig: true
+        });
+        this.config = new Conf<{ ignoredNodes: string[] }>({
+            projectName: 'workflowycli',
+            defaults: { ignoredNodes: ['Archive'] }
         });
 
         if (process.env.WF_RESET) {
@@ -115,20 +120,15 @@ export class TreeSyncService {
     private syncInBackground(): void {
         if (this.syncInProgress) return;
 
-        // Catch errors to avoid unhandled rejections in background
-        this.syncInProgress = this.syncBlocking({ silent: true })
-            .catch(e => {
-                // Should we log background sync errors? Maybe just debug.
-                // console.error("Background sync failed:", e.message);
-                return this.inMemoryTree || []; // Return fallback
-            })
-            .finally(() => {
-                this.syncInProgress = null;
-            });
+        void this.syncBlocking({ silent: true }).catch(() => {
+            // Ignore background sync errors. Reads can continue using cached data.
+        });
     }
 
     /**
-     * Blocking sync with timeout and progress indication
+     * Blocking sync with timeout and progress indication.
+     * Uses listAll() for a single-request full-tree fetch, with recursive
+     * fetchFullTree() as a fallback if the beta endpoint fails.
      */
     private async syncBlocking(options: { showProgress?: boolean; silent?: boolean } = {}): Promise<WorkflowyNode[]> {
         // If already syncing, join the existing promise
@@ -136,48 +136,142 @@ export class TreeSyncService {
             return this.syncInProgress;
         }
 
-        const startTime = Date.now();
-        let nodeCount = 0;
+        const syncPromise = (async (): Promise<WorkflowyNode[]> => {
+            const startTime = Date.now();
 
-        const timeoutPromise = new Promise<never>((_, reject) => {
-            setTimeout(() => reject(new Error('Sync timed out after 60 seconds')), SYNC_TIMEOUT_MS);
-        });
-
-        const syncTask = (async () => {
-            return await this.fetchFullTree('None', (count) => {
-                nodeCount = count;
-                if (options.showProgress && !options.silent) {
-                    process.stderr.write(`\rSyncing... ${nodeCount} nodes`);
-                }
+            const timeoutPromise = new Promise<never>((_, reject) => {
+                const timer = setTimeout(() => reject(new Error(`Sync timed out after ${SYNC_TIMEOUT_MS / 1000}s`)), SYNC_TIMEOUT_MS);
+                timer.unref(); // Prevent timer from keeping the event loop alive
             });
+
+            const syncTask = (async (): Promise<WorkflowyNode[]> => {
+                // --- Primary: single-request bulk fetch ---
+                try {
+                    if (!options.silent && options.showProgress) {
+                        process.stderr.write('\rFetching full tree...');
+                    }
+                    const flat = await this.client.listAll();
+                    const tree = this.buildTreeFromFlat(flat);
+                    if (!options.silent && options.showProgress) {
+                        process.stderr.write(`\rFetched ${flat.length} nodes`);
+                    }
+                    return tree;
+                } catch (listAllErr: any) {
+                    // Beta endpoint may be rate-limited (429) or unavailable
+                    if (!options.silent) {
+                        console.error(chalk.yellow(`\nlist-all unavailable (${listAllErr.message}), falling back to recursive sync...`));
+                    }
+                }
+
+                // --- Fallback: recursive per-node fetch ---
+                let nodeCount = 0;
+                return await this.fetchFullTree('None', (count) => {
+                    nodeCount = count;
+                    if (options.showProgress && !options.silent) {
+                        process.stderr.write(`\rSyncing... ${nodeCount} nodes`);
+                    }
+                });
+            })();
+
+            try {
+                const tree = await Promise.race([syncTask, timeoutPromise]);
+
+                // Cache it
+                const now = Date.now();
+                this.cache.set('tree', { syncedAt: now, root: tree });
+                this.inMemoryTree = tree;
+                this.lastSyncedAt = now;
+
+                if (!options.silent && options.showProgress) {
+                    const elapsed = now - startTime;
+                    const count = this.countNodes(tree);
+                    console.error(chalk.dim(`\rSynced ${count} nodes in ${elapsed}ms`));
+                }
+
+                return tree;
+            } catch (e: any) {
+                if (!options.silent) {
+                    console.error(chalk.red(`\nSync failed: ${e.message}`));
+                }
+                // Return stale cache if available
+                if (this.inMemoryTree) {
+                    if (!options.silent) console.error(chalk.yellow('Using stale cache.'));
+                    return this.inMemoryTree;
+                }
+                throw e;
+            }
         })();
 
-        try {
-            const tree = await Promise.race([syncTask, timeoutPromise]);
-
-            // Cache it
-            const now = Date.now();
-            this.cache.set('tree', { syncedAt: now, root: tree });
-            this.inMemoryTree = tree;
-            this.lastSyncedAt = now;
-
-            if (!options.silent && options.showProgress) {
-                const elapsed = now - startTime;
-                console.error(chalk.dim(`\rSynced ${nodeCount} nodes in ${elapsed}ms`));
+        const trackedPromise = syncPromise.finally(() => {
+            if (this.syncInProgress === trackedPromise) {
+                this.syncInProgress = null;
             }
+        });
 
-            return tree;
-        } catch (e: any) {
-            if (!options.silent) {
-                console.error(chalk.red(`\nSync failed: ${e.message}`));
-            }
-            // Return stale cache if available
-            if (this.inMemoryTree) {
-                if (!options.silent) console.error(chalk.yellow('Using stale cache.'));
-                return this.inMemoryTree;
-            }
-            throw e;
+        this.syncInProgress = trackedPromise;
+        return trackedPromise;
+    }
+
+    /**
+     * Convert flat array from listAll() into a nested WorkflowyNode[] tree.
+     */
+    private buildTreeFromFlat(flat: WorkflowyFlatNode[]): WorkflowyNode[] {
+        // Build lookup maps
+        const nodeMap = new Map<string, WorkflowyNode>();
+        const childrenMap = new Map<string, WorkflowyNode[]>(); // parentId -> children
+
+        for (const item of flat) {
+            const node: WorkflowyNode = {
+                id: item.id,
+                name: item.name || '',
+                ch: [],
+            };
+            if (item.note) node.note = item.note;
+            if (item.completedAt) node.completedAt = item.completedAt;
+            if (item.priority !== undefined) node.k = item.priority;
+
+            nodeMap.set(item.id, node);
+
+            const pid = item.parent_id || 'None';
+            if (!childrenMap.has(pid)) childrenMap.set(pid, []);
+            childrenMap.get(pid)!.push(node);
         }
+
+        // Attach children to parents
+        for (const [pid, children] of childrenMap) {
+            // Filter out ignored nodes and sort by priority (k)
+            const filteredChildren = children.filter(c => !this.isIgnored(c.name));
+            filteredChildren.sort((a, b) => (a.k || 0) - (b.k || 0));
+
+            if (pid === 'None' || pid === 'null' || pid === '') {
+                continue; // root-level — handled below
+            }
+            const parent = nodeMap.get(pid);
+            if (parent) {
+                parent.ch = filteredChildren;
+            }
+        }
+
+        // Root-level nodes
+        const roots = childrenMap.get('None') || [];
+        const filteredRoots = roots.filter(r => !this.isIgnored(r.name));
+        filteredRoots.sort((a, b) => (a.k || 0) - (b.k || 0));
+        return filteredRoots;
+    }
+
+    private isIgnored(name: string): boolean {
+        if (!name) return false;
+        const ignoredNodes = this.config.get('ignoredNodes') || [];
+        return ignoredNodes.some(ignored => ignored.toLowerCase() === name.toLowerCase());
+    }
+
+    private countNodes(tree: WorkflowyNode[]): number {
+        let count = 0;
+        for (const node of tree) {
+            count++;
+            if (node.ch) count += this.countNodes(node.ch);
+        }
+        return count;
     }
 
     // Expose for hybrid caching
@@ -303,20 +397,22 @@ export class TreeSyncService {
         runningCount = { value: 0 }
     ): Promise<WorkflowyNode[]> {
         const children = await this.client.getNodes(parentId);
-        runningCount.value += children.length;
+        const filteredChildren = children.filter(c => !this.isIgnored(c.name));
+
+        runningCount.value += filteredChildren.length;
         if (onProgress && runningCount.value % 10 === 0) { // Update every 10 nodes to reduce I/O
             onProgress(runningCount.value);
         }
 
         // Recursively fetch descendants
         // We can now fire all requests in parallel; the Client's semaphore will throttle network calls.
-        if (children.length > 0) {
-            await Promise.all(children.map(async (child) => {
+        if (filteredChildren.length > 0) {
+            await Promise.all(filteredChildren.map(async (child) => {
                 child.ch = await this.fetchFullTree(child.id, onProgress, runningCount);
             }));
         }
 
-        return children;
+        return filteredChildren;
     }
 
     /**

@@ -18,6 +18,8 @@ A powerful command-line interface for Workflowy, allowing you to navigate and ma
 -   **Clipboard Support**: Copy nodes and their children to the clipboard.
 -   **Import/Export**: Move data freely with Markdown, JSON, and OPML support.
 -   **AI-Agent Bridge**: ID-based suite and MCP server for RAG workflows.
+-   **Safer Full Syncs**: Full-tree refreshes are single-flight, so concurrent commands reuse one in-progress sync instead of starting duplicates.
+-   **Transactional Ignore Updates**: `wf ignore add|rm` keeps the last working cache and rolls back the ignore list if the refresh fails.
 
 ## Installation
 
@@ -91,6 +93,8 @@ wf add "Item" -p /Inbox  # Add to specific path
 wf rm "Item" -f          # Delete item (requires -f)
 wf complete "Item"       # Toggle completion
 wf mv "Item" "Dest"      # Move item
+wf ignore add "Archive"  # Ignore large nodes to speed up sync
+wf ignore ls             # Show the current ignore list
 
 # Search & content
 wf find "query"          # Search in current directory (default)
@@ -128,6 +132,7 @@ Once inside the REPL, you can use the following commands:
 | `copy` | Copy node content to clipboard | `copy [index] [--json]` |
 | `find` | Search for nodes (local cache) | `find [path] <query> [--notes] [--regex] [--json]` |
 | `sync` | Force full tree sync | `sync [--json]` |
+| `ignore` | Manage ignored nodes to speed up sync | `ignore [add|rm|ls] [node_name]` |
 | `refresh` | Refresh the current view | `refresh [--json]` |
 | `clear` | Clear the screen | `clear` |
 | `help` | Show available commands | `help [command]` |
@@ -197,6 +202,12 @@ This node contains the CLI development tasks.
 [1] /Projects/New Idea
 [2] /Personal/Gift Idea
 ```
+
+### Sync and Ignore Behavior
+
+- Full-tree syncs are deduplicated. If multiple commands need a refresh at the same time, the CLI shares one in-progress sync instead of hitting the API repeatedly.
+- `wf ignore add ...` and `wf ignore rm ...` refresh the tree immediately to apply the new rule.
+- If that refresh fails, the CLI restores the previous ignore list and keeps the last good cached tree in place.
 
 ## JSON Output for Scripting
 
@@ -368,6 +379,14 @@ npm test
 
 Mock mode uses a fake in-memory tree, perfect for development and testing.
 
+### Debug Mode
+
+To enable debug logging, particularly for inspecting API responses and payload structures, set the `WF_DEBUG` environment variable:
+
+```bash
+WF_DEBUG=1 wf ls
+```
+
 ## Roadmap
 
 - [ ] **Core SDK**: Decouple logic into `@workflowy/core` for any Node.js project.
@@ -378,5 +397,4 @@ Mock mode uses a fake in-memory tree, perfect for development and testing.
 ## License
 
 MIT
-
 
